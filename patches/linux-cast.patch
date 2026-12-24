@@ -1,0 +1,635 @@
+diff --git a/lorie/src/main/cpp/CMakeLists.txt b/lorie/src/main/cpp/CMakeLists.txt
+index 7c96a8a..90a620d 100644
+--- a/lorie/src/main/cpp/CMakeLists.txt
++++ b/lorie/src/main/cpp/CMakeLists.txt
+@@ -80,3 +80,5 @@ set(CMAKE_REQUIRED_QUIET ${CMAKE_REQUIRED_QUIET_OLD})
+ foreach(project xorgproto fontenc md pixman tirpc xshmfence Xdmcp Xau Xfont2 xkbcomp xserver)
+     include(recipes/${project}.cmake)
+ endforeach()
++
++include(recipes/cast.cmake)
+diff --git a/lorie/src/main/cpp/lorie/buffer.c b/lorie/src/main/cpp/lorie/buffer.c
+index c899999..b2e2079 100644
+--- a/lorie/src/main/cpp/lorie/buffer.c
++++ b/lorie/src/main/cpp/lorie/buffer.c
+@@ -47,7 +47,7 @@ struct LorieBuffer {
+ };
+ 
+ __attribute__((unused))
+-static int memfd_create(const char *name, unsigned int flags) {
++static int lorie_memfd_create(const char *name, unsigned int flags) {
+ #ifndef __NR_memfd_create
+ #if defined __i386__
+ #define __NR_memfd_create 356
+@@ -82,7 +82,7 @@ int LorieBuffer_createRegion(char const* name, size_t size) {
+     if (fd >= 0)
+         return fd;
+ 
+-    fd = memfd_create(name, MFD_CLOEXEC|MFD_ALLOW_SEALING);
++    fd = lorie_memfd_create(name, MFD_CLOEXEC|MFD_ALLOW_SEALING);
+     if (fd >= 0) {
+         ftruncate (fd, (off_t) size);
+         return fd;
+diff --git a/lorie/src/main/cpp/lorie/cast.cpp b/lorie/src/main/cpp/lorie/cast.cpp
+new file mode 100644
+index 0000000..71a9a2d
+--- /dev/null
++++ b/lorie/src/main/cpp/lorie/cast.cpp
+@@ -0,0 +1,470 @@
++// linux-cast: máy chủ X của Termux:X11 vẽ bằng GPU thẳng vào surface của bộ nén phần cứng.
++// Không có cửa sổ Android, không chép hình qua CPU ở chặng máy chủ X -> bộ nén.
++// Không có -o: chờ app macOS nối qua "adb forward tcp:0 localabstract:linux-cast" (giao thức: PROTOCOL v1 trong plan).
++// Có -o: ghi video ra file để thử.
++// Cách dùng: linux-cast [-s RỘNGxCAO] [-r FPS] [-b BITRATE] [-c hevc|avc] [-o file] [-t giây] -- :DISPLAY [tham số X]
++#include <dlfcn.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <math.h>
++#include <poll.h>
++#include <signal.h>
++#include <stddef.h>
++#include <sys/socket.h>
++#include <sys/uio.h>
++#include <sys/un.h>
++#include <linux/input-event-codes.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <time.h>
++#include <unistd.h>
++#include <media/NdkMediaCodec.h>
++#include "lorie.h"
++
++extern "C" void lorieFrameTick(void);
++
++static int W = 1920, H = 1080, FPS = 60, BITRATE = 20000000, SECONDS = 0, outFd = -1;
++static const char *mime = "video/hevc";
++// Bionic ARM64 bắt buộc vùng TLS của file chạy căn 64 byte
++alignas(64) static thread_local volatile char tlsAlign[64] = {1};
++static int wakePipe[2];
++static AMediaCodec *codec;
++
++static double ms() { timespec t{}; clock_gettime(CLOCK_MONOTONIC, &t); return (double) t.tv_sec * 1e3 + (double) t.tv_nsec / 1e6; }
++
++static void ready() { char c = 1; write(wakePipe[1], &c, 1); }
++static const lorieServerHost castHost = { .sendBroadcast = ready, .sendBroadcastDelayed = ready, .setDocumentTag = [](const char *) {} };
++
++static void startBinder() {
++    // Bộ nén nằm ở tiến trình khác, cần luồng binder để nhận bộ đệm trả về
++    if (void *l = dlopen("libbinder_ndk.so", RTLD_NOW)) {
++        auto setMax = (int (*)(uint32_t)) dlsym(l, "ABinderProcess_setThreadPoolMaxThreadCount");
++        auto start = (void (*)()) dlsym(l, "ABinderProcess_startThreadPool");
++        if (setMax) setMax(4);
++        if (start) start();
++    }
++}
++
++static ANativeWindow *startEncoder() {
++    codec = AMediaCodec_createEncoderByType(mime);
++    if (!codec) return nullptr;
++    AMediaFormat *f = AMediaFormat_new();
++    AMediaFormat_setString(f, "mime", mime);
++    AMediaFormat_setInt32(f, "width", W);
++    AMediaFormat_setInt32(f, "height", H);
++    AMediaFormat_setInt32(f, "color-format", 0x7F000789); // COLOR_FormatSurface
++    AMediaFormat_setInt32(f, "bitrate", BITRATE);
++    AMediaFormat_setInt32(f, "frame-rate", FPS);
++    // Bắt buộc CBR: ở chế độ mặc định (VBR) chip này bỏ luôn phần sửa màu của các ô nền tối,
++    // để lại vệt đỏ/xanh nằm yên tới khung khóa kế tiếp (đo bằng phone/abtest.sh)
++    AMediaFormat_setInt32(f, "bitrate-mode", 2);
++    if (!strcmp(mime, "video/hevc")) { // không đặt thì chip ghi Level 1.0 vào luồng
++        long luma = (long) W * H, rate = luma * FPS;
++        AMediaFormat_setInt32(f, "profile", 1); // HEVCProfileMain
++        AMediaFormat_setInt32(f, "level", luma <= 2228224 && rate <= 133693440 ? 0x1000    // Main tier 4.1
++                                        : luma <= 8912896 && rate <= 267386880 ? 0x4000    // 5.0
++                                        : 0x10000);                                        // 5.1
++    }
++    AMediaFormat_setInt32(f, "i-frame-interval", 10);
++    AMediaFormat_setInt32(f, "priority", 0);
++    AMediaFormat_setInt32(f, "operating-rate", FPS * 2);
++    AMediaFormat_setInt32(f, "max-bframes", 0);
++    AMediaFormat_setInt32(f, "latency", 1);
++    AMediaFormat_setInt32(f, "vendor.qti-ext-enc-low-latency.enable", 1);
++    // Thử nghiệm: CAST_FMT="khoá=số,khoá=số" ghi đè cấu hình bộ nén
++    if (const char *x = getenv("CAST_FMT")) {
++        char b[512]; strlcpy(b, x, sizeof(b));
++        char *save = nullptr;
++        for (char *k = strtok_r(b, ",", &save); k; k = strtok_r(nullptr, ",", &save))
++            if (char *v = strchr(k, '=')) { *v++ = 0; AMediaFormat_setInt32(f, k, atoi(v)); }
++    }
++    ANativeWindow *w = nullptr;
++    media_status_t e = AMediaCodec_configure(codec, f, nullptr, nullptr, AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
++    if (e == AMEDIA_OK) e = AMediaCodec_createInputSurface(codec, &w);
++    if (e == AMEDIA_OK) e = AMediaCodec_start(codec);
++    AMediaFormat_delete(f);
++    if (e != AMEDIA_OK) { dprintf(2, "linux-cast: encoder error %d\n", e); return nullptr; }
++    return w;
++}
++
++// ---- Giao thức v1: mọi số little-endian (ARM64 sẵn là little-endian), đầu gói 8 byte ----
++enum : uint8_t {
++    P_HELLO_ACK = 0x01, P_VIDEO_CONFIG = 0x02, P_VIDEO_FRAME = 0x03, P_PONG = 0x06,
++    P_HELLO = 0x81, P_MOUSE_MOVE = 0x82, P_MOUSE_BUTTON = 0x83, P_SCROLL = 0x84, P_KEY = 0x85,
++    P_TEXT = 0x86, P_RELEASE_ALL = 0x87, P_REQUEST_KEYFRAME = 0x88, P_PING = 0x8A,
++};
++struct __attribute__((packed)) Header { uint8_t type, flags; uint16_t reserved; uint32_t length; };
++struct __attribute__((packed)) Hello { char magic[4]; uint16_t version, width, height, fps; uint32_t bitrate, caps; };
++struct __attribute__((packed)) HelloAck { uint16_t version, width, height, fps; uint8_t codec, zero[3]; uint32_t caps; };
++static_assert(sizeof(Header) == 8 && sizeof(Hello) == 20 && sizeof(HelloAck) == 16, "wire layout");
++#define MAX_PACKET (16u << 20)
++#define MAX_TEXT 65536u
++
++static pthread_mutex_t sendLock = PTHREAD_MUTEX_INITIALIZER, xLock = PTHREAD_MUTEX_INITIALIZER;
++static int sock = -1, xFd = -1;
++static lorie_shared_server_state *shared;
++static volatile bool draining;
++static pthread_t drainThread;
++static bool streaming, keyDown[KEY_CNT], buttonDown[4];
++
++static bool sendPacket(int fd, uint8_t type, uint8_t flags, const void *a, size_t an, const void *b, size_t bn) {
++    Header h = { type, flags, 0, (uint32_t) (an + bn) };
++    iovec v[3] = { { &h, sizeof(h) }, { (void *) a, an }, { (void *) b, bn } };
++    size_t left = sizeof(h) + an + bn;
++    bool ok = true;
++    pthread_mutex_lock(&sendLock);
++    double start = ms();
++    for (int k = 0; left;) {
++        while (!v[k].iov_len) k++;
++        ssize_t n = writev(fd, v + k, 3 - k);
++        if (n < 0 && errno == EINTR) continue;
++        if (n <= 0) { ok = false; break; }
++        left -= n;
++        // Ghi hết giờ có thể vẫn trả về một phần, nên hạn chót tính cho cả gói
++        if (left && ms() - start > 2900) { ok = false; break; }
++        for (; n;) {
++            size_t c = (size_t) n < v[k].iov_len ? (size_t) n : v[k].iov_len;
++            v[k].iov_base = (char *) v[k].iov_base + c; v[k].iov_len -= c; n -= (ssize_t) c;
++            if (!v[k].iov_len && n) k++;
++        }
++    }
++    pthread_mutex_unlock(&sendLock);
++    if (!ok) shutdown(fd, SHUT_RDWR); // gói dở dang: bỏ hẳn kết nối, vòng chính sẽ dọn
++    return ok;
++}
++
++static void *drain(void *) {
++    double sum = 0, worst = 0, last = ms();
++    int frames = 0, fd = sock;
++    uint32_t seq = 0;
++    size_t bytes = 0;
++    bool alive = fd >= 0;
++    while (draining) {
++        AMediaCodecBufferInfo i;
++        ssize_t n = AMediaCodec_dequeueOutputBuffer(codec, &i, 50000);
++        if (n >= 0) {
++            size_t size;
++            uint8_t *p = AMediaCodec_getOutputBuffer(codec, n, &size) + i.offset;
++            bool config = i.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG;
++            if (outFd >= 0) write(outFd, p, i.size);
++            if (alive && config) alive = sendPacket(fd, P_VIDEO_CONFIG, 0, p, i.size, nullptr, 0);
++            else if (alive && i.size) {
++                struct __attribute__((packed)) { uint64_t pts; uint32_t seq; } f = { (uint64_t) i.presentationTimeUs, seq++ };
++                alive = sendPacket(fd, P_VIDEO_FRAME, i.flags & 1 /* BUFFER_FLAG_KEY_FRAME */, &f, sizeof(f), p, i.size);
++            }
++            bytes += i.size;
++            if (!config) {
++                double l = ms() - (double) i.presentationTimeUs / 1e3;
++                sum += l; worst = l > worst ? l : worst; frames++;
++            }
++            AMediaCodec_releaseOutputBuffer(codec, n, false);
++        }
++        if (ms() - last >= 5000) {
++            if (frames) dprintf(2, "linux-cast: %.0f fps, draw to sent avg %.1f ms, max %.1f ms, %.1f Mbps\n",
++                                frames / (ms() - last) * 1e3, sum / frames, worst, (double) bytes * 8 / (ms() - last) / 1e3);
++            sum = worst = 0; frames = 0; bytes = 0; last = ms();
++        }
++    }
++    return nullptr;
++}
++
++static void sendX(const lorieEvent &e) {
++    pthread_mutex_lock(&xLock);
++    write(xFd, &e, sizeof(e));
++    pthread_mutex_unlock(&xLock);
++}
++
++static void redraw() { lorieEvent e{}; e.type = EVENT_VIEW_CHANGED; sendX(e); }
++
++static void applySize() {
++    shared->view.x = shared->view.y = 0;
++    shared->view.width = shared->view.expectedWidth = W;
++    shared->view.height = shared->view.expectedHeight = H;
++    shared->view.hiddenBottom = 0;
++    shared->view.zoomPercent = 100;
++    shared->view.filtering = GL_NEAREST;
++    shared->view.pinchAnchorSourceX = shared->view.pinchAnchorSourceY = -1.f;
++    lorieEvent e{};
++    e.screenSize = { .t = EVENT_SCREEN_SIZE, .width = (uint16_t) W, .height = (uint16_t) H, .framerate = (uint16_t) FPS, .name_size = 0, .name = nullptr };
++    sendX(e);
++    redraw();
++}
++
++static bool startStream() {
++    ANativeWindow *window = startEncoder();
++    if (!window) {
++        if (codec) AMediaCodec_delete(codec);
++        codec = nullptr;
++        return false;
++    }
++    draining = true;
++    pthread_create(&drainThread, nullptr, drain, nullptr);
++    lorieWindowChanged(window); // máy chủ X giữ và tự nhả window
++    applySize();
++    return streaming = true;
++}
++
++static void stopStream() {
++    if (!streaming) return;
++    lorieWindowChanged(nullptr); // chờ bộ vẽ rời surface trước khi tắt bộ nén
++    draining = false;
++    pthread_join(drainThread, nullptr);
++    AMediaCodec_stop(codec);
++    AMediaCodec_delete(codec);
++    codec = nullptr;
++    streaming = false;
++}
++
++// ---- Chuột và phím ----
++static void mouse(float x, float y, uint8_t detail, bool down) {
++    lorieEvent e{};
++    e.mouse = { .t = EVENT_MOUSE, .x = x, .y = y, .detail = detail, .down = down, .relative = false };
++    sendX(e);
++}
++
++static void key(uint16_t code, bool down) {
++    if (!code || code >= KEY_CNT || keyDown[code] == down) return;
++    keyDown[code] = down;
++    lorieEvent e{};
++    e.key = { .t = EVENT_KEY, .key = (uint16_t) (code + 8), .state = down }; // X = evdev + 8
++    sendX(e);
++}
++
++static void button(uint8_t b, bool down) {
++    if (b < 1 || b > 3 || buttonDown[b] == down) return;
++    buttonDown[b] = down;
++    mouse(0, 0, b, down);
++}
++
++static void releaseAll() {
++    for (int b = 1; b <= 3; b++) button(b, false);
++    for (int c = 1; c < KEY_CNT; c++) key(c, false);
++}
++
++static void text(const uint8_t *p, size_t n) {
++    for (size_t i = 0; i < n;) {
++        uint32_t c = p[i++];
++        int more = c < 0x80 ? 0 : (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : -1;
++        if (more < 0) continue;
++        if (more) c &= 0x3F >> more;
++        bool ok = true;
++        for (int k = 0; k < more; k++) {
++            if (i >= n || (p[i] & 0xC0) != 0x80) { ok = false; break; }
++            c = c << 6 | (p[i++] & 0x3F);
++        }
++        if (!ok || !c || c > 0x10FFFF) continue;
++        if (c == '\n' || c == '\r' || c == '\t') {
++            uint16_t k = c == '\t' ? KEY_TAB : KEY_ENTER;
++            key(k, true); key(k, false);
++            continue;
++        }
++        lorieEvent e{};
++        e.unicode = { .t = EVENT_UNICODE, .code = c };
++        sendX(e);
++    }
++}
++
++// ---- Kết nối ----
++static bool readAll(int fd, void *p, size_t n) {
++    for (auto *b = (char *) p; n;) {
++        ssize_t r = read(fd, b, n);
++        if (r < 0 && errno == EINTR) continue;
++        if (r <= 0) return false;
++        b += r; n -= r;
++    }
++    return true;
++}
++
++static int clampInt(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
++
++static bool hello(const Hello &h) {
++    if (memcmp(h.magic, "LCST", 4) || h.version != 1) { dprintf(2, "linux-cast: bad HELLO\n"); return false; }
++    W = clampInt(h.width, 640, 3840) & ~7; // CVT chỉ nhận chiều rộng chia hết cho 8
++    H = clampInt(h.height, 480, 2160) & ~1;
++    if (W == 1360 && H == 768) W = 1352; // libxcvt luôn đổi 1360x768 thành 1366x768, bộ vẽ sẽ chờ mãi
++    FPS = clampInt(h.fps, 10, 60);
++    BITRATE = clampInt((int) (h.bitrate > 80000000u ? 80000000u : h.bitrate), 1000000, 80000000);
++    HelloAck a = { 1, (uint16_t) W, (uint16_t) H, (uint16_t) FPS, 1, {}, 0 };
++    if (!sendPacket(sock, P_HELLO_ACK, 0, &a, sizeof(a), nullptr, 0)) return false;
++    if (!startStream()) return false;
++    dprintf(2, "linux-cast: client connected, %dx%d@%d, %d Mbps\n", W, H, FPS, BITRATE / 1000000);
++    return true;
++}
++
++// Đọc và xử lý đúng một gói; false = ngắt kết nối
++static bool handlePacket() {
++    static uint8_t body[MAX_TEXT];
++    Header h;
++    if (!readAll(sock, &h, sizeof(h)) || h.length > MAX_PACKET) return false;
++    if (h.length > sizeof(body)) {
++        for (size_t left = h.length; left;) {
++            size_t n = left < sizeof(body) ? left : sizeof(body);
++            if (!readAll(sock, body, n)) return false;
++            left -= n;
++        }
++        return streaming;
++    }
++    if (!readAll(sock, body, h.length)) return false;
++    if (!streaming) {
++        Hello hi;
++        if (h.type != P_HELLO || h.length < sizeof(hi)) return false;
++        memcpy(&hi, body, sizeof(hi));
++        return hello(hi);
++    }
++    float f[2];
++    switch (h.type) {
++        case P_MOUSE_MOVE:
++        case P_SCROLL:
++            if (h.length < sizeof(f)) return false;
++            memcpy(f, body, sizeof(f));
++            if (!isfinite(f[0]) || !isfinite(f[1])) break;
++            if (h.type == P_MOUSE_MOVE) mouse(f[0], f[1], 0, false);
++            else mouse(fmaxf(-12000, fminf(12000, f[0])), fmaxf(-12000, fminf(12000, f[1])), 4, false);
++            break;
++        case P_MOUSE_BUTTON:
++            if (h.length < 2) return false;
++            button(body[0], body[1] != 0);
++            break;
++        case P_KEY:
++            if (h.length < 3) return false;
++            key((uint16_t) (body[0] | body[1] << 8), body[2] != 0);
++            break;
++        case P_TEXT: text(body, h.length); break;
++        case P_RELEASE_ALL: releaseAll(); break;
++        case P_REQUEST_KEYFRAME: {
++            AMediaFormat *p = AMediaFormat_new();
++            AMediaFormat_setInt32(p, "request-sync", 0);
++            AMediaCodec_setParameters(codec, p);
++            AMediaFormat_delete(p);
++            redraw(); // màn hình đứng yên vẫn phải có khung mới
++            break;
++        }
++        case P_PING:
++            if (h.length < 8) return false;
++            return sendPacket(sock, P_PONG, 0, body, 8, nullptr, 0);
++        default: break; // gói lạ: đã đọc hết, bỏ qua
++    }
++    return true;
++}
++
++static void dropClient() {
++    if (sock < 0) return;
++    shutdown(sock, SHUT_RDWR); // luồng gửi đang chờ sẽ thoát ngay
++    releaseAll();
++    stopStream();
++    close(sock);
++    sock = -1;
++    dprintf(2, "linux-cast: client disconnected\n");
++}
++
++static void acceptClient(int listener) {
++    int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
++    if (fd < 0) return;
++    ucred c{};
++    socklen_t n = sizeof(c);
++    // Chỉ nhận adbd (shell hoặc root) và chính Termux; app khác trên máy không được điều khiển desktop
++    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &c, &n) || (c.uid != 0 && c.uid != 2000 && c.uid != getuid())) {
++        dprintf(2, "linux-cast: refused uid %d\n", (int) c.uid);
++        close(fd);
++        return;
++    }
++    dropClient(); // kết nối mới nhất thắng
++    timeval t = { 3, 0 };
++    int buf = 256 * 1024; // hàng đợi ngắn để không dồn độ trễ
++    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof(t));
++    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof(t));
++    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
++    sock = fd;
++}
++
++static void *serve(void *) {
++    sockaddr_un a{};
++    a.sun_family = AF_UNIX;
++    // CAST_SOCKET: tên khác để thử mà không đụng phiên đang chạy
++    const char *name = getenv("CAST_SOCKET") ? getenv("CAST_SOCKET") : "linux-cast";
++    strlcpy(a.sun_path + 1, name, sizeof(a.sun_path) - 1);
++    int l = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (bind(l, (sockaddr *) &a, offsetof(sockaddr_un, sun_path) + 1 + strlen(a.sun_path + 1)) || listen(l, 4)) {
++        dprintf(2, "linux-cast: cannot listen (%s), another copy running?\n", strerror(errno));
++        _exit(1);
++    }
++    dprintf(2, "linux-cast: waiting for the Mac on localabstract:%s\n", name);
++    double since = 0;
++    for (;;) {
++        pollfd p[2] = { { l, POLLIN, 0 }, { sock, POLLIN, 0 } };
++        poll(p, 2, sock >= 0 && !streaming ? 500 : -1);
++        if (p[1].revents && !handlePacket()) dropClient();
++        else if (sock >= 0 && !streaming && ms() - since > 3000) dropClient(); // không gửi HELLO
++        if (p[0].revents & POLLIN) { acceptClient(l); since = ms(); }
++    }
++}
++
++// Đóng vai app hiển thị đối với máy chủ X
++static void *xClient(void *) {
++    char c;
++    read(wakePipe[0], &c, 1);
++    int fd = lorieCreateXConnection();
++    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
++    lorieEvent e;
++    while (read(fd, &e, sizeof(e)) == sizeof(e)) {
++        if (e.type == EVENT_CLIPBOARD_SEND) { // chưa dùng, đọc bỏ
++            for (uint32_t left = e.clipboardSend.count; left;) {
++                char b[4096]; ssize_t r = read(fd, b, left < sizeof(b) ? left : sizeof(b));
++                if (r <= 0) return nullptr;
++                left -= r;
++            }
++        } else if (e.type == EVENT_SHARED_SERVER_STATE) {
++            int sfd = ancil_recv_fd(fd);
++            if (shared) { close(sfd); continue; } // cùng một vùng nhớ, gửi lại khi máy chủ X reset
++            void *s = mmap(nullptr, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
++            close(sfd);
++            if (s == MAP_FAILED) { dprintf(2, "linux-cast: cannot map server state\n"); _exit(1); }
++            shared = (lorie_shared_server_state *) s;
++            xFd = fd;
++            if (outFd >= 0) { if (!startStream()) _exit(1); }
++            else {
++                applySize();
++                pthread_t t;
++                pthread_create(&t, nullptr, serve, nullptr);
++            }
++        }
++    }
++    return nullptr;
++}
++
++int main(int argc, char **argv) {
++    tlsAlign[0] = 2;
++    int o;
++    while ((o = getopt(argc, argv, "+s:r:b:c:o:t:")) != -1) switch (o) {
++        case 's': if (sscanf(optarg, "%dx%d", &W, &H) != 2) return 2; break;
++        case 'r': FPS = clampInt(atoi(optarg), 10, 60); break;
++        case 'b': BITRATE = atoi(optarg); break;
++        case 'c': mime = strcmp(optarg, "avc") ? "video/hevc" : "video/avc"; break;
++        case 'o': outFd = open(optarg, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600); break;
++        case 't': SECONDS = atoi(optarg); break;
++        default: return 2;
++    }
++    pipe2(wakePipe, O_CLOEXEC);
++    signal(SIGPIPE, SIG_IGN);
++    startBinder();
++    pthread_t t;
++    pthread_create(&t, nullptr, xClient, nullptr);
++    argv[optind - 1] = (char *) "Xlorie";
++    if (!lorieStartServer(argc - optind + 1, argv + optind - 1, nullptr, &castHost)) return 1;
++    // Nhịp vẽ riêng, không theo vsync của điện thoại: điện thoại tắt màn hình thì Mac vẫn có hình
++    timespec next{};
++    clock_gettime(CLOCK_MONOTONIC, &next);
++    for (double end = ms() + SECONDS * 1e3; !SECONDS || ms() < end;) {
++        next.tv_nsec += 1000000000L / FPS;
++        if (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; next.tv_sec++; }
++        timespec now{};
++        clock_gettime(CLOCK_MONOTONIC, &now);
++        if (now.tv_sec > next.tv_sec + 1) next = now; // máy vừa ngủ dậy: không chạy bù
++        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr);
++        lorieFrameTick();
++    }
++    _exit(0);
++}
+diff --git a/lorie/src/main/cpp/lorie/cmdentrypoint.cpp b/lorie/src/main/cpp/lorie/cmdentrypoint.cpp
+index 96a8a1a..d47377d 100644
+--- a/lorie/src/main/cpp/lorie/cmdentrypoint.cpp
++++ b/lorie/src/main/cpp/lorie/cmdentrypoint.cpp
+@@ -225,9 +225,11 @@ bool lorieStartServer(int serverArgc, char** serverArgv, JavaVM* javaVm, const l
+         return false;
+     }
+ 
+-    AChoreographer *choreographer = AChoreographer_getInstance();
++    // linux-cast: without a JVM the host paces frames itself through lorieFrameTick()
++    AChoreographer *choreographer = vm ? AChoreographer_getInstance() : nullptr;
+     // Trigger it first time
+-    AChoreographer_postFrameCallback(choreographer, (AChoreographer_frameCallback) lorieChoreographerFrameCallback, choreographer);
++    if (choreographer)
++        AChoreographer_postFrameCallback(choreographer, (AChoreographer_frameCallback) lorieChoreographerFrameCallback, choreographer);
+ 
+     pthread_create(&t, nullptr, +[](void* cookie) -> void* {
+         if (cookie && ((JavaVM*) cookie)->AttachCurrentThread(&serverEnv, nullptr) != JNI_OK)
+diff --git a/lorie/src/main/cpp/lorie/lorie.h b/lorie/src/main/cpp/lorie/lorie.h
+index 77e308d..ca2bfbb 100644
+--- a/lorie/src/main/cpp/lorie/lorie.h
++++ b/lorie/src/main/cpp/lorie/lorie.h
+@@ -298,13 +298,14 @@ struct Renderer : lorie_renderer_state {
+     GLuint g_texture_program = 0, gv_pos = 0, gv_coords = 0;
+     GLuint g_texture_program_bgra = 0, gv_pos_bgra = 0, gv_coords_bgra = 0;
+ 
+-    EGLint configAttribs[13] = {
++    EGLint configAttribs[15] = {
+         EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+         EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+         EGL_RED_SIZE, 8,
+         EGL_GREEN_SIZE, 8,
+         EGL_BLUE_SIZE, 8,
+-        EGL_ALPHA_SIZE, 0,
++        EGL_ALPHA_SIZE, 8,
++        EGL_RECORDABLE_ANDROID, EGL_TRUE, // linux-cast: the surface belongs to a video encoder
+         EGL_NONE
+     };
+ 
+diff --git a/lorie/src/main/cpp/lorie/renderer.cpp b/lorie/src/main/cpp/lorie/renderer.cpp
+index c961b71..6e167d9 100644
+--- a/lorie/src/main/cpp/lorie/renderer.cpp
++++ b/lorie/src/main/cpp/lorie/renderer.cpp
+@@ -964,6 +964,15 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
+     waitForNextFrame = true;
+     pthread_mutex_unlock(&lock);
+ 
++    // linux-cast: stamp the frame so the encoder side can measure latency
++    static PFNEGLPRESENTATIONTIMEANDROIDPROC presentationTime = nullptr;
++    if (!presentationTime)
++        presentationTime = (PFNEGLPRESENTATIONTIMEANDROIDPROC) eglGetProcAddress("eglPresentationTimeANDROID");
++    if (presentationTime) {
++        timespec now{};
++        clock_gettime(CLOCK_MONOTONIC, &now);
++        presentationTime(egl_display, sfc, now.tv_sec * 1000000000LL + now.tv_nsec);
++    }
+     if (eglSwapBuffers(egl_display, sfc) != EGL_TRUE)
+         printEglError("Failed to swap buffers", __LINE__);
+ 
+diff --git a/lorie/src/main/cpp/lorie/x11stubs.c b/lorie/src/main/cpp/lorie/x11stubs.c
+new file mode 100644
+index 0000000..591313a
+--- /dev/null
++++ b/lorie/src/main/cpp/lorie/x11stubs.c
+@@ -0,0 +1,15 @@
++// Hàm phía ứng dụng X (libX11) mà xkbcomp nhúng có tham chiếu nhưng máy chủ không gọi.
++#include <stdlib.h>
++void XFreeModifiermap(void) { abort(); }
++void XGetKeyboardMapping(void) { abort(); }
++void XGetModifierMapping(void) { abort(); }
++void XkbUseExtension(void) { abort(); }
++void _XFreeMutex_fn(void) { abort(); }
++void _XGetRequest(void) { abort(); }
++void _XReply(void) { abort(); }
++void _XkbCopyFromReadBuffer(void) { abort(); }
++void _XkbFreeReadBuffer(void) { abort(); }
++void _XkbGetReadBufferCountedString(void) { abort(); }
++void _XkbGetReadBufferPtr(void) { abort(); }
++void _XkbInitReadBuffer(void) { abort(); }
++void _XkbSkipReadBufferData(void) { abort(); }
+diff --git a/lorie/src/main/cpp/lorie/xserver/InitOutput.c b/lorie/src/main/cpp/lorie/xserver/InitOutput.c
+index 3591541..0890a1b 100644
+--- a/lorie/src/main/cpp/lorie/xserver/InitOutput.c
++++ b/lorie/src/main/cpp/lorie/xserver/InitOutput.c
+@@ -782,8 +782,15 @@ static void lorieWorkingQueueCallback(int fd, int __unused ready, void __unused
+     eventfd_read(fd, &dummy);
+ }
+ 
++void lorieFrameTick(void);
++
+ void lorieChoreographerFrameCallback(__unused long t, AChoreographer* d) {
+     AChoreographer_postFrameCallback(d, (AChoreographer_frameCallback) lorieChoreographerFrameCallback, d);
++    lorieFrameTick();
++}
++
++// linux-cast: also called from its own timer, because the phone's vsync stops together with its screen
++void lorieFrameTick(void) {
+     if (pScreenPtr) {
+         QueueWorkProc(lorieRedraw, NULL, NULL);
+         lorieWakeServer();
+diff --git a/lorie/src/main/cpp/recipes/cast.cmake b/lorie/src/main/cpp/recipes/cast.cmake
+new file mode 100644
+index 0000000..9c4b0f8
+--- /dev/null
++++ b/lorie/src/main/cpp/recipes/cast.cmake
+@@ -0,0 +1,8 @@
++add_executable(linux-cast "xserver/mi/miinitext.c" "xserver/hw/xquartz/keysym2ucs.c" "libxcvt/lib/libxcvt.c" "lorie/shm/shmem.c"
++        "lorie/clipboard.c" "lorie/xserver/InitOutput.c" "lorie/xserver/InitInput.c" "lorie/xserver/InputXKB.c" "lorie/renderer.cpp"
++        "lorie/buffer.c" "lorie/cmdentrypoint.cpp" "lorie/utils.cpp" "lorie/workqueue.cpp" "lorie/cast.cpp" "lorie/x11stubs.c")
++target_include_directories(linux-cast PRIVATE ${inc} "libxcvt/include" "lorie")
++target_compile_definitions(linux-cast PRIVATE "APPLICATION_ID=\"com.termux.x11\"")
++target_link_options(linux-cast PRIVATE "-Wl,--as-needed" "-Wl,--allow-shlib-undefined" "-Wl,--gc-sections" "-Wl,--error-limit=0" "-nostdlib++" "-Wl,-rpath=/system/lib64")
++target_link_libraries(linux-cast "-Wl,--whole-archive" ${XSERVER_LIBS} "-Wl,--no-whole-archive" android mediandk log m z EGL GLESv2 dl)
++target_compile_options(linux-cast PRIVATE ${compile_options} "$<$<COMPILE_LANGUAGE:C>:${c_only_compile_options}>" "$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti>")
+diff --git a/lorie/src/main/cpp/recipes/xkbcomp.cmake b/lorie/src/main/cpp/recipes/xkbcomp.cmake
+index a7a2a33..478dd53 100644
+--- a/lorie/src/main/cpp/recipes/xkbcomp.cmake
++++ b/lorie/src/main/cpp/recipes/xkbcomp.cmake
+@@ -4,7 +4,7 @@ file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/X11")
+ 
+ add_custom_command(
+         OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ks_tables.h"
+-        COMMAND "/usr/bin/gcc" "-o" "${CMAKE_CURRENT_BINARY_DIR}/makekeys" "${CMAKE_CURRENT_SOURCE_DIR}/libx11/src/util/makekeys.c" "&&"
++        COMMAND "clang" "-o" "${CMAKE_CURRENT_BINARY_DIR}/makekeys" "${CMAKE_CURRENT_SOURCE_DIR}/libx11/src/util/makekeys.c" "&&"
+             "${CMAKE_CURRENT_BINARY_DIR}/makekeys" "keysymdef.h" "XF86keysym.h" "Sunkeysym.h" "DECkeysym.h" "HPkeysym.h" ">" "${CMAKE_CURRENT_BINARY_DIR}/ks_tables.h"
+         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/xorgproto/include/X11"
+         COMMENT "Generating source code (ks_tables.h)"
