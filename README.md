@@ -4,19 +4,19 @@
 
 Đã thử trên Mi 9T Pro (Adreno 640), Android 16: 1080p, khoảng 60 fps. Máy khác chưa thử.
 
-## Build trong Termux
+## Cài trong Termux
 ```
-pkg install git cmake ninja clang python bison patch
-git clone https://github.com/quanghuuxx/linux-cast-termux.git ~/linux-cast
-cd ~/linux-cast
-bash setup.sh && bash configure.sh && bash build.sh
+curl -fsSL https://raw.githubusercontent.com/quanghuuxx/linux-cast-termux/master/install.sh | bash
 ```
-Thư mục phải là `~/linux-cast`, vì các script dùng đường dẫn này.
+Cần máy 64-bit, Android 11 trở lên và khoảng 1,5 GB trống. Chạy lại lệnh này để cập nhật. Không cần root để cài.
+
+Mã nằm ở `~/linux-cast`, các script dùng đúng đường dẫn này. Tự build lại: `bash ~/linux-cast/build.sh`.
 
 ## Chạy
 ```
-~/linux-cast/build/linux-cast -- :7 -ac -noreset
+linux-cast
 ```
+Không có tham số thì chạy ở màn hình `:0`, tương đương `linux-cast -- :0 -ac -noreset`.
 Trên Mac: `adb forward tcp:0 localabstract:linux-cast`, rồi nối app vào cổng được in ra. Giao thức nằm ở `docs/macos-plan.md`, mục 5.
 
 `scripts/linux.sh` là ví dụ mở cả desktop XFCE (`linux.sh mac`). Nó cần root, chroot Debian ở `/data/local/tmp/chrootDebian` và Turnip; sửa `ALLOWED_SSID` cho hợp với bạn.
