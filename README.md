@@ -81,6 +81,8 @@ Mở `~/.termux/linux.sh`, đổi `TEN-WIFI-CUA-BAN` thành tên Wi-Fi của b�
 ## GPU cho ứng dụng Linux
 Việc vẽ màn hình và nén video luôn dùng GPU và chip nén. Riêng ứng dụng Linux muốn vẽ bằng GPU thì cần driver Turnip, chỉ dành cho chip Adreno (Snapdragon) và không cần root. Kho này không kèm Turnip; thiếu nó thì ứng dụng vẽ bằng CPU.
 
+Khung hình của ứng dụng dùng Turnip được GPU đọc thẳng, CPU không phải chép. linux-cast tự kiểm tra driver, máy nào không hỗ trợ thì tự quay về cách chép bằng CPU. Nếu hình bị lỗi, thử tắt phần này bằng `CAST_DIRECT=0 linux-cast`.
+
 ## Kích thước hình truyền đi
 Mặc định **1920x1080 (tỉ lệ 16:9), 60 fps, 20 Mbps**. Kích thước này độc lập với màn hình điện thoại.
 

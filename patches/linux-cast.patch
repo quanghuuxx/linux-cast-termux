@@ -9,10 +9,23 @@ index 7c96a8a..90a620d 100644
 +
 +include(recipes/cast.cmake)
 diff --git a/lorie/src/main/cpp/lorie/buffer.c b/lorie/src/main/cpp/lorie/buffer.c
-index c899999..b2e2079 100644
+index c899999..fc69f44 100644
 --- a/lorie/src/main/cpp/lorie/buffer.c
 +++ b/lorie/src/main/cpp/lorie/buffer.c
-@@ -47,7 +47,7 @@ struct LorieBuffer {
+@@ -17,10 +17,11 @@
+ #include <sys/mman.h>
+ #include <sys/socket.h>
+ #include <unistd.h>
++#include <dlfcn.h>
+ #include <errno.h>
+ #include <EGL/egl.h>
+ #include <EGL/eglext.h>
+-#include <GLES2/gl2.h>
++#include <GLES3/gl3.h>
+ #include <GLES2/gl2ext.h>
+ #include <android/sharedmem.h>
+ #include "list.h"
+@@ -47,7 +48,7 @@ struct LorieBuffer {
  };
  
  __attribute__((unused))
@@ -21,7 +34,7 @@ index c899999..b2e2079 100644
  #ifndef __NR_memfd_create
  #if defined __i386__
  #define __NR_memfd_create 356
-@@ -82,7 +82,7 @@ int LorieBuffer_createRegion(char const* name, size_t size) {
+@@ -82,7 +83,7 @@ int LorieBuffer_createRegion(char const* name, size_t size) {
      if (fd >= 0)
          return fd;
  
@@ -30,6 +43,294 @@ index c899999..b2e2079 100644
      if (fd >= 0) {
          ftruncate (fd, (off_t) size);
          return fd;
+@@ -200,7 +201,10 @@ __LIBC_HIDDEN__ LorieBuffer* LorieBuffer_allocate(int32_t width, int32_t height,
+ }
+ 
+ __LIBC_HIDDEN__ LorieBuffer* LorieBuffer_wrapFileDescriptor(int32_t width, int32_t stride, int32_t height, int8_t format, int fd, off_t offset) {
+-    return allocate(width, stride, height, format, LORIEBUFFER_FD, NULL, fd, stride * height * sizeof(uint32_t), offset, false);
++    LorieBuffer *buffer = allocate(width, stride, height, format, LORIEBUFFER_FD, NULL, fd, stride * height * sizeof(uint32_t), offset, false);
++    if (buffer)
++        buffer->desc.imported = true;
++    return buffer;
+ }
+ 
+ __LIBC_HIDDEN__ LorieBuffer* LorieBuffer_wrapAHardwareBuffer(AHardwareBuffer* buffer) {
+@@ -424,6 +428,208 @@ __LIBC_HIDDEN__ void LorieBuffer_recvHandleFromUnixSocket(int socketFd, LorieBuf
+     *outBuffer = ret;
+ }
+ 
++// linux-cast: 0 = not tried yet, 1 = the GPU reads clients' dma-bufs in place, -1 = it can not
++static int directImport;
++
++__LIBC_HIDDEN__ bool LorieBuffer_isDirect(LorieBuffer* buffer) {
++    return buffer && buffer->desc.imported && buffer->image;
++}
++
++static EGLImage imageFromAHardwareBuffer(AHardwareBuffer* buffer) {
++    const EGLint attributes[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
++    return eglCreateImageKHR(eglGetCurrentDisplay(), EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, eglGetNativeClientBufferANDROID(buffer), attributes);
++}
++
++typedef struct { int version, numFds, numInts, data[]; } NativeHandle;
++static const NativeHandle* (*getNativeHandle)(const AHardwareBuffer*);
++static int (*createFromHandle)(const AHardwareBuffer_Desc*, const NativeHandle*, int32_t, AHardwareBuffer**);
++
++static AHardwareBuffer* allocateLinear(uint32_t width, uint32_t height, AHardwareBuffer_Desc* desc) {
++    AHardwareBuffer *b = NULL;
++    *desc = (AHardwareBuffer_Desc) { .width = width, .height = height, .format = AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM, .layers = 1,
++            .usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER };
++    if (__builtin_available(android 26, *)) {
++        if (AHardwareBuffer_allocate(desc, &b))
++            return NULL;
++        AHardwareBuffer_describe(b, desc);
++    }
++    return b;
++}
++
++// The driver only takes Android's own buffers as textures, so the client's dma-buf is put in the place of the memory
++// of one: the handle of a real buffer of the same shape is copied with its first descriptor replaced.
++// The image is as wide as the stride of the buffer and has the rows Mesa adds for padding, *rows tells how many there
++// are: both sizes must agree or Android rejects the handle.
++static EGLImage imageFromDmabuf(LorieBuffer* buffer, int* rows) {
++    int fd = buffer->fd, stride = buffer->desc.stride;
++    off_t size = lseek(fd, 0, SEEK_END);
++    int height = (int) (size / (stride * 4));
++    AHardwareBuffer *shape, *wrapped = NULL;
++    AHardwareBuffer_Desc desc;
++    EGLImage image = NULL;
++
++    if (buffer->offset || height < buffer->desc.height || !getNativeHandle || !createFromHandle || !(shape = allocateLinear(stride, height, &desc)))
++        return NULL;
++
++    const NativeHandle *h = getNativeHandle(shape);
++    if (h && h->numFds > 0 && desc.stride == (uint32_t) stride) {
++        size_t size = sizeof(*h) + (h->numFds + h->numInts) * sizeof(int);
++        NativeHandle *copy = malloc(size);
++        if (copy) {
++            memcpy(copy, h, size);
++            copy->data[0] = fd;
++            if (createFromHandle(&desc, copy, 3 /* CREATE_FROM_HANDLE_METHOD_CLONE */, &wrapped))
++                wrapped = NULL;
++            free(copy);
++        }
++    }
++    if (__builtin_available(android 26, *)) {
++        if (wrapped) {
++            image = imageFromAHardwareBuffer(wrapped);
++            AHardwareBuffer_release(wrapped); // the image holds its own reference
++        }
++        AHardwareBuffer_release(shape);
++    }
++    if (rows)
++        *rows = height;
++    return image;
++}
++
++// GPU copies made by the X server's own thread, which has its own GL context.
++static struct { uint64_t id; EGLImage image; GLuint texture, fbo; } gpuCache[16];
++static unsigned gpuCacheNext;
++
++static void gpuCacheDrop(int i) {
++    if (!gpuCache[i].image)
++        return;
++    glDeleteFramebuffers(1, &gpuCache[i].fbo);
++    glDeleteTextures(1, &gpuCache[i].texture);
++    eglDestroyImageKHR(eglGetCurrentDisplay(), gpuCache[i].image);
++    gpuCache[i].image = NULL;
++}
++
++static GLuint gpuFramebuffer(LorieBuffer* buffer) {
++    for (int i = 0; i < 16; i++)
++        if (gpuCache[i].image && gpuCache[i].id == buffer->desc.id)
++            return gpuCache[i].fbo;
++
++    int i = (int) (gpuCacheNext++ % 16);
++    gpuCacheDrop(i);
++    EGLImage image = buffer->desc.type == LORIEBUFFER_AHARDWAREBUFFER ? imageFromAHardwareBuffer(buffer->desc.buffer)
++                     : imageFromDmabuf(buffer, NULL);
++    if (!image)
++        return 0;
++
++    gpuCache[i].id = buffer->desc.id;
++    gpuCache[i].image = image;
++    glGenTextures(1, &gpuCache[i].texture);
++    glBindTexture(GL_TEXTURE_2D, gpuCache[i].texture);
++    glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
++    glGenFramebuffers(1, &gpuCache[i].fbo);
++    glBindFramebuffer(GL_FRAMEBUFFER, gpuCache[i].fbo);
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gpuCache[i].texture, 0);
++    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
++        return gpuCache[i].fbo;
++    gpuCacheDrop(i);
++    return 0;
++}
++
++__LIBC_HIDDEN__ void LorieBuffer_gpuForget(LorieBuffer* buffer) {
++    if (buffer && directImport > 0)
++        for (int i = 0; i < 16; i++)
++            if (gpuCache[i].id == buffer->desc.id)
++                gpuCacheDrop(i);
++}
++
++__LIBC_HIDDEN__ bool LorieBuffer_gpuCopy(LorieBuffer* dst, LorieBuffer* src, const LorieBuffer_Box* box, int n) {
++    GLuint from = gpuFramebuffer(src), to = from ? gpuFramebuffer(dst) : 0;
++    if (!from || !to)
++        return false;
++
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, from);
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, to);
++    for (; n > 0; n--, box++)
++        glBlitFramebuffer(box->srcX, box->srcY, box->srcX + box->w, box->srcY + box->h,
++                          box->dstX, box->dstY, box->dstX + box->w, box->dstY + box->h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++    // Sleeps until the pixels are there, the client gets its buffer back right after this
++    EGLSyncKHR fence = eglCreateSyncKHR(eglGetCurrentDisplay(), EGL_SYNC_FENCE_KHR, NULL);
++    if (fence != EGL_NO_SYNC_KHR) {
++        eglClientWaitSyncKHR(eglGetCurrentDisplay(), fence, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, 1000000000LL);
++        eglDestroySyncKHR(eglGetCurrentDisplay(), fence);
++    } else
++        glFinish();
++    return glGetError() == GL_NO_ERROR;
++}
++
++// Copies a known picture through a borrowed descriptor and compares it, so a driver that quietly
++// misreads such buffers is found out here and not on the user's screen.
++static bool gpuSelfTest(void) {
++    enum { W = 256, H = 64 };
++    AHardwareBuffer_Desc da, db;
++    AHardwareBuffer *a = allocateLinear(W, H, &da), *b = allocateLinear(W, H, &db);
++    LorieBuffer *src = NULL, *dst = NULL;
++    uint32_t *p = NULL;
++    bool ok = false;
++
++    if (__builtin_available(android 26, *)) {
++        if (!a || !b || da.stride != W || AHardwareBuffer_lock(a, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, (void**) &p))
++            goto end;
++        for (int i = 0; i < W * H; i++)
++            p[i] = i * 2654435761u;
++        AHardwareBuffer_unlock(a, NULL);
++
++        const NativeHandle *h = getNativeHandle(a);
++        const LorieBuffer_Box box = { .srcX = 8, .srcY = 4, .dstX = 16, .dstY = 9, .w = 200, .h = 50 };
++        if (!h || h->numFds < 1 || !(src = LorieBuffer_wrapFileDescriptor(W, W, H, AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM, h->data[0], 0)))
++            goto end;
++        AHardwareBuffer_acquire(b); // the wrapper takes one reference
++        dst = LorieBuffer_wrapAHardwareBuffer(b);
++        if (!dst || !LorieBuffer_gpuCopy(dst, src, &box, 1) || AHardwareBuffer_lock(b, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, (void**) &p))
++            goto end;
++        ok = true;
++        for (int y = 0; ok && y < box.h; y++)
++            for (int x = 0; ok && x < box.w; x++)
++                ok = !((p[(y + box.dstY) * db.stride + x + box.dstX] ^ ((y + box.srcY) * W + x + box.srcX) * 2654435761u) & 0xffffff);
++        AHardwareBuffer_unlock(b, NULL);
++        end:
++        for (int i = 0; i < 16; i++)
++            gpuCacheDrop(i);
++        if (src) __LorieBuffer_free(src);
++        if (dst) __LorieBuffer_free(dst);
++        if (a) AHardwareBuffer_release(a);
++        if (b) AHardwareBuffer_release(b);
++    }
++    return ok;
++}
++
++__LIBC_HIDDEN__ bool LorieBuffer_gpuReady(void) {
++    if (directImport)
++        return directImport > 0;
++
++    const EGLint want[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT_KHR, EGL_NONE },
++            version[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE }, tiny[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
++    EGLDisplay d = eglGetDisplay(EGL_DEFAULT_DISPLAY);
++    EGLConfig config;
++    EGLint n = 0;
++    const char *e = getenv("CAST_DIRECT"); // CAST_DIRECT=0 turns all of this off
++    bool ok = false;
++
++    if ((!e || strcmp(e, "0") != 0) && eglGetNativeClientBufferANDROID && eglInitialize(d, NULL, NULL)
++        && eglChooseConfig(d, want, &config, 1, &n) && n) {
++        EGLContext ctx = eglCreateContext(d, config, EGL_NO_CONTEXT, version);
++        EGLSurface surface = eglCreatePbufferSurface(d, config, tiny);
++        void *lib = dlopen("libnativewindow.so", RTLD_NOW);
++        if (lib) {
++            getNativeHandle = dlsym(lib, "AHardwareBuffer_getNativeHandle");
++            createFromHandle = dlsym(lib, "AHardwareBuffer_createFromHandle");
++        }
++        ok = getNativeHandle && createFromHandle && ctx != EGL_NO_CONTEXT && eglMakeCurrent(d, surface, surface, ctx) && gpuSelfTest();
++    }
++    dprintf(2, "linux-cast: frames of GPU clients are %s\n", ok ? "read in place by the GPU" : "copied by the CPU");
++    __atomic_store_n(&directImport, ok ? 1 : -1, __ATOMIC_RELEASE);
++    return ok;
++}
++
+ __LIBC_HIDDEN__ void LorieBuffer_attachToGL(LorieBuffer* buffer) {
+     const EGLint imageAttributes[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
+     if (!eglGetCurrentDisplay() || !buffer)
+@@ -441,6 +647,11 @@ __LIBC_HIDDEN__ void LorieBuffer_attachToGL(LorieBuffer* buffer) {
+         glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, buffer->image);
+     else if (buffer->desc.data && buffer->desc.width > 0 && buffer->desc.height > 0) {
+         int format = buffer->desc.format == AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM ? GL_BGRA_EXT : GL_RGBA;
++        if (buffer->desc.imported && __atomic_load_n(&directImport, __ATOMIC_ACQUIRE) > 0
++            && (buffer->image = imageFromDmabuf(buffer, &buffer->desc.imageRows))) {
++            glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, buffer->image);
++            return;
++        }
+         // The renderer uploads the whole image the first time it draws the buffer, so we are not uploading pixels
+         glTexImage2D(GL_TEXTURE_2D, 0, format, buffer->desc.stride, buffer->desc.height, 0, format, GL_UNSIGNED_BYTE, NULL);
+     }
+@@ -466,7 +677,7 @@ __LIBC_HIDDEN__ void LorieBuffer_bindTexture(LorieBuffer *buffer) {
+ }
+ 
+ __LIBC_HIDDEN__ void LorieBuffer_uploadRows(LorieBuffer *buffer, int y1, int y2) {
+-    if (!buffer || buffer->desc.type != LORIEBUFFER_FD)
++    if (!buffer || buffer->desc.type != LORIEBUFFER_FD || buffer->image)
+         return;
+ 
+     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y1, buffer->desc.stride, y2 - y1, buffer->desc.format == AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM ? GL_BGRA_EXT : GL_RGBA, GL_UNSIGNED_BYTE, (uint32_t*) buffer->desc.data + (size_t) y1 * buffer->desc.stride);
+@@ -478,6 +689,8 @@ __LIBC_HIDDEN__ unsigned int LorieBuffer_getGLTextureId(LorieBuffer *buffer) {
+ 
+ __LIBC_HIDDEN__ bool LorieBuffer_isRgba(LorieBuffer *buffer) {
+     const LorieBuffer_Desc *desc = LorieBuffer_description(buffer);
++    if (LorieBuffer_isDirect(buffer))
++        return true; // B, G, R, X pixels seen through an RGBA texture
+     return desc->format != AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM && !desc->rgbaContent;
+ }
+ 
+diff --git a/lorie/src/main/cpp/lorie/buffer.h b/lorie/src/main/cpp/lorie/buffer.h
+index cb22aae..fd2c0f6 100644
+--- a/lorie/src/main/cpp/lorie/buffer.h
++++ b/lorie/src/main/cpp/lorie/buffer.h
+@@ -22,6 +22,8 @@ typedef struct {
+     int32_t width, height, stride;
+     uint8_t format, type;
+     bool rgbaContent;
++    bool imported; // linux-cast: memory of an X client, received through DRI3
++    int32_t imageRows; // linux-cast: height of the texture when the GPU reads such a buffer in place
+     uint64_t id;
+     AHardwareBuffer* _Nullable buffer;
+     void* _Nullable data;
+@@ -205,6 +207,23 @@ unsigned int LorieBuffer_getGLTextureId(LorieBuffer* _Nullable buffer);
+  */
+ bool LorieBuffer_isRgba(LorieBuffer* _Nullable buffer);
+ 
++/**
++ * linux-cast: tells if the GPU can work on clients' dma-bufs in place. The first call sets up GL for the calling thread,
++ * which must be the X server's one; LorieBuffer_gpuCopy and LorieBuffer_gpuForget belong to the same thread.
++ */
++bool LorieBuffer_gpuReady(void);
++
++typedef struct { int srcX, srcY, dstX, dstY, w, h; } LorieBuffer_Box;
++
++/** linux-cast: copies pixels as they are and returns when they are written. Neither buffer may be locked for the CPU. */
++bool LorieBuffer_gpuCopy(LorieBuffer* _Nonnull dst, LorieBuffer* _Nonnull src, const LorieBuffer_Box* _Nonnull box, int n);
++
++/** linux-cast: must be called before the buffer goes away. */
++void LorieBuffer_gpuForget(LorieBuffer* _Nullable buffer);
++
++/** linux-cast: the GPU reads this buffer in place, there is nothing to upload. */
++bool LorieBuffer_isDirect(LorieBuffer* _Nullable buffer);
++
+ /**
+  * Marks buffer as holding pixels in R, G, B, A byte order instead of the X server's B, G, R, X.
+  *
 diff --git a/lorie/src/main/cpp/lorie/cast.cpp b/lorie/src/main/cpp/lorie/cast.cpp
 new file mode 100644
 index 0000000..71a9a2d
@@ -546,10 +847,46 @@ index 77e308d..ca2bfbb 100644
      };
  
 diff --git a/lorie/src/main/cpp/lorie/renderer.cpp b/lorie/src/main/cpp/lorie/renderer.cpp
-index c961b71..6e167d9 100644
+index c961b71..310996c 100644
 --- a/lorie/src/main/cpp/lorie/renderer.cpp
 +++ b/lorie/src/main/cpp/lorie/renderer.cpp
-@@ -964,6 +964,15 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
+@@ -831,7 +831,7 @@ bool Renderer::cursorNeedsRedraw() const {
+ }
+ 
+ void Renderer::redrawLocked(bool* waitingForBuffers) {
+-    float xfactor = 1.f;
++    float xfactor = 1.f, yfactor = 1.f;
+     const LorieBuffer_Desc *desc = nullptr;
+     EGLSync fence;
+ 
+@@ -944,18 +944,22 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
+     drawRequested = FALSE;
+ 
+     LorieBuffer_bindTexture(buffer);
++    bool direct = LorieBuffer_isDirect(buffer); // linux-cast
+     if (desc->type == LORIEBUFFER_FD) {
+-        uploadDamagedRows(buffer);
++        if (direct)
++            yfactor = (float) desc->height / (float) desc->imageRows;
++        else
++            uploadDamagedRows(buffer);
+         xfactor = (float) desc->width/(float) desc->stride;
+     }
+     drawRegion(0, -1.f, -1.f, 1.f, 1.f,
+-               sourceLeft / (float) desc->width * xfactor, sourceTop / (float) desc->height,
++               sourceLeft / (float) desc->width * xfactor, sourceTop / (float) desc->height * yfactor,
+                (sourceLeft + sourceWidth) / (float) desc->width * xfactor,
+-               (sourceTop + sourceHeight) / (float) desc->height,
++               (sourceTop + sourceHeight) / (float) desc->height * yfactor,
+                LorieBuffer_isRgba(buffer));
+     // glTexSubImage2D reads the pixels before it returns, so an fd-backed root is free for the X server
+     // right after the upload and there is nothing to wait for. Other buffers are read by the GPU directly.
+-    fence = desc->type == LORIEBUFFER_FD ? EGL_NO_SYNC_KHR : eglCreateSyncKHR(egl_display, EGL_SYNC_FENCE_KHR, nullptr);
++    fence = desc->type == LORIEBUFFER_FD && !direct ? EGL_NO_SYNC_KHR : eglCreateSyncKHR(egl_display, EGL_SYNC_FENCE_KHR, nullptr);
+     glFlush();
+ 
+     // Wait until root window drawing is finished before giving control back to X server
+@@ -964,6 +968,15 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
      waitForNextFrame = true;
      pthread_mutex_unlock(&lock);
  
@@ -587,10 +924,18 @@ index 0000000..591313a
 +void _XkbInitReadBuffer(void) { abort(); }
 +void _XkbSkipReadBufferData(void) { abort(); }
 diff --git a/lorie/src/main/cpp/lorie/xserver/InitOutput.c b/lorie/src/main/cpp/lorie/xserver/InitOutput.c
-index 3591541..0890a1b 100644
+index 3591541..84e6a09 100644
 --- a/lorie/src/main/cpp/lorie/xserver/InitOutput.c
 +++ b/lorie/src/main/cpp/lorie/xserver/InitOutput.c
-@@ -782,8 +782,15 @@ static void lorieWorkingQueueCallback(int fd, int __unused ready, void __unused
+@@ -109,6 +109,7 @@ static char *documentTag = NULL;
+ typedef struct {
+     LorieBuffer *buffer;
+     bool flipped, wasLocked, imported;
++    bool parked; // linux-cast: written by the GPU and left unlocked until the CPU needs it
+     void *locked;
+     void *mem;
+     RegionRec swapped;
+@@ -782,8 +783,15 @@ static void lorieWorkingQueueCallback(int fd, int __unused ready, void __unused
      eventfd_read(fd, &dummy);
  }
  
@@ -606,6 +951,146 @@ index 3591541..0890a1b 100644
      if (pScreenPtr) {
          QueueWorkProc(lorieRedraw, NULL, NULL);
          lorieWakeServer();
+@@ -946,8 +954,8 @@ Bool loriePresentFlip(__unused RRCrtcPtr crtc, __unused uint64_t event_id, __unu
+ 
+     const LorieBuffer_Desc *desc = LorieBuffer_description(priv->buffer);
+     char *forceFlip = getenv("TERMUX_X11_FORCE_FLIP");
+-    if (desc->type == LORIEBUFFER_FD && priv->imported && !(forceFlip && strcmp(forceFlip, "1") == 0))
+-        return FALSE; // For some reason it does not work fine with turnip.
++    if (desc->type == LORIEBUFFER_FD && priv->imported && !LorieBuffer_gpuReady() && !(forceFlip && strcmp(forceFlip, "1") == 0))
++        return FALSE; // The renderer would have to upload the whole buffer, which is not better than copying it.
+ 
+     // Regular buffers can not be shared to activity, we must explicitly convert LorieBuffer to FD or AHardwareBuffer
+     lorieEnsureGpuSampleable(pixmap, pvfb->root.legacyDrawing ? LORIEBUFFER_FD : LORIEBUFFER_AHARDWAREBUFFER);
+@@ -1022,6 +1030,7 @@ void lorieExaDestroyPixmap(__unused ScreenPtr pScreen, void *driverPriv) {
+         if (priv->locked)
+             LorieBuffer_unlock(priv->buffer);
+         lorieUnregisterBuffer(priv->buffer);
++        LorieBuffer_gpuForget(priv->buffer);
+         LorieBuffer_release(priv->buffer);
+     }
+     RegionUninit(&priv->swapped);
+@@ -1074,7 +1083,8 @@ static Bool lorieMapPixmap(PixmapPtr pPix, int index) {
+             dprintf(2, "Failed to lock buffer, err %d\n", err);
+             return FALSE;
+         }
+-        priv->wasLocked = FALSE;
++        priv->wasLocked = priv->parked;
++        priv->parked = false;
+     } else
+         priv->wasLocked = TRUE;
+ 
+@@ -1256,15 +1266,39 @@ static struct {
+     uint32_t *srcData, *dstData;
+     int srcStride, dstStride, ydir;
+     bool swap;
++    // linux-cast: the boxes are collected and copied by the GPU at once
++    bool gpu;
++    LorieBuffer_Box *box;
++    int boxes, room, pixels;
+ } lorieCopy;
+ 
+-static Bool loriePrepareCopy(PixmapPtr pSrc, PixmapPtr pDst, __unused int xdir, int ydir, int alu, Pixel planemask) {
+-    LoriePixmapPriv *srcPriv = exaGetPixmapDriverPrivate(pSrc), *dstPriv = exaGetPixmapDriverPrivate(pDst);
+-    bool srcRgba = lorieHasRgbaContent(pSrc), dstRgba = lorieHasRgbaContent(pDst);
+-    if ((!srcRgba && !dstRgba) || alu != GXcopy || (planemask & FbFullMask(pDst->drawable.depth)) != FbFullMask(pDst->drawable.depth)
+-        || pSrc->drawable.bitsPerPixel != 32 || pDst->drawable.bitsPerPixel != 32)
+-        return FALSE;
++// Frames of GPU clients live in uncached memory, reading them takes the CPU ten times longer than usual.
++static bool lorieCanCopyWithGpu(LoriePixmapPriv *src, LoriePixmapPriv *dst) {
++    return src && dst && src->buffer && dst->buffer && src->imported && !src->mem && !dst->mem
++        && LorieBuffer_description(src->buffer)->type == LORIEBUFFER_FD
++        && LorieBuffer_description(dst->buffer)->type == LORIEBUFFER_AHARDWAREBUFFER && !dst->imported
++        && LorieBuffer_gpuReady();
++}
+ 
++static bool lorieCopyWithGpu(PixmapPtr pDst) {
++    LoriePixmapPriv *dst = exaGetPixmapDriverPrivate(pDst), *src = exaGetPixmapDriverPrivate(lorieCopy.src);
++    bool done;
++
++    if (pScreenPtr->GetScreenPixmap(pScreenPtr) == pDst)
++        lorieRequestLockTake();
++    if (dst->locked) {
++        // Brings the CPU writes over to the GPU. It stays unlocked: flushing the caches costs the most here,
++        // and there is nothing to flush for the next frames while only the GPU writes to it.
++        LorieBuffer_unlock(dst->buffer);
++        dst->locked = NULL;
++        dst->parked = true;
++    }
++    done = LorieBuffer_gpuCopy(dst->buffer, src->buffer, lorieCopy.box, lorieCopy.boxes);
++    return done;
++}
++
++static Bool loriePrepareCopyCpu(PixmapPtr pSrc, PixmapPtr pDst) {
++    LoriePixmapPriv *srcPriv = exaGetPixmapDriverPrivate(pSrc), *dstPriv = exaGetPixmapDriverPrivate(pDst);
+     if (!lorieMapPixmap(pDst, EXA_PREPARE_DEST))
+         return FALSE;
+     if (pSrc != pDst && !lorieMapPixmap(pSrc, EXA_PREPARE_SRC)) {
+@@ -1272,17 +1306,42 @@ static Bool loriePrepareCopy(PixmapPtr pSrc, PixmapPtr pDst, __unused int xdir,
+         return FALSE;
+     }
+ 
+-    lorieCopy.src = pSrc;
+     lorieCopy.srcData = srcPriv->locked ?: srcPriv->mem;
+     lorieCopy.dstData = dstPriv->locked ?: dstPriv->mem;
+     lorieCopy.srcStride = pSrc->devKind / 4;
+     lorieCopy.dstStride = pDst->devKind / 4;
++    return TRUE;
++}
++
++static Bool loriePrepareCopy(PixmapPtr pSrc, PixmapPtr pDst, __unused int xdir, int ydir, int alu, Pixel planemask) {
++    LoriePixmapPriv *srcPriv = exaGetPixmapDriverPrivate(pSrc), *dstPriv = exaGetPixmapDriverPrivate(pDst);
++    bool srcRgba = lorieHasRgbaContent(pSrc), dstRgba = lorieHasRgbaContent(pDst);
++    bool gpu = !srcRgba && !dstRgba && lorieCanCopyWithGpu(srcPriv, dstPriv);
++    if ((!srcRgba && !dstRgba && !gpu) || alu != GXcopy || (planemask & FbFullMask(pDst->drawable.depth)) != FbFullMask(pDst->drawable.depth)
++        || pSrc->drawable.bitsPerPixel != 32 || pDst->drawable.bitsPerPixel != 32)
++        return FALSE;
++
++    lorieCopy.src = pSrc;
++    lorieCopy.gpu = gpu;
++    lorieCopy.boxes = lorieCopy.pixels = 0;
+     lorieCopy.ydir = ydir;
+     lorieCopy.swap = srcRgba != dstRgba;
+-    return TRUE;
++    if (gpu)
++        return TRUE; // lorieDoneCopy maps them if it comes to that
++    return loriePrepareCopyCpu(pSrc, pDst);
+ }
+ 
+ static void lorieCopyBox(__unused PixmapPtr pDst, int srcX, int srcY, int dstX, int dstY, int w, int h) {
++    if (lorieCopy.gpu) {
++        if (lorieCopy.boxes == lorieCopy.room) {
++            lorieCopy.room = lorieCopy.room * 2 + 16;
++            lorieCopy.box = XNFreallocarray(lorieCopy.box, lorieCopy.room, sizeof(*lorieCopy.box));
++        }
++        lorieCopy.box[lorieCopy.boxes++] = (LorieBuffer_Box) { srcX, srcY, dstX, dstY, w, h };
++        lorieCopy.pixels += w * h;
++        return;
++    }
++
+     uint32_t *src = lorieCopy.srcData + srcY * lorieCopy.srcStride + srcX;
+     uint32_t *dst = lorieCopy.dstData + dstY * lorieCopy.dstStride + dstX;
+     if (!lorieCopy.srcData || !lorieCopy.dstData)
+@@ -1299,6 +1358,19 @@ static void lorieCopyBox(__unused PixmapPtr pDst, int srcX, int srcY, int dstX,
+ }
+ 
+ static void lorieDoneCopy(PixmapPtr pDst) {
++    if (lorieCopy.gpu) {
++        lorieCopy.gpu = false;
++        // Waking the GPU up costs more than it saves on small pieces, unless the CPU would have to flush its caches first
++        if ((lorieCopy.pixels >= 128 * 128 || ((LoriePixmapPriv*) exaGetPixmapDriverPrivate(pDst))->parked) && lorieCopyWithGpu(pDst))
++            return;
++        if (!loriePrepareCopyCpu(lorieCopy.src, pDst))
++            return;
++        for (int i = 0; i < lorieCopy.boxes; i++) {
++            LorieBuffer_Box *b = &lorieCopy.box[i];
++            lorieCopyBox(pDst, b->srcX, b->srcY, b->dstX, b->dstY, b->w, b->h);
++        }
++    }
++
+     if (lorieCopy.src != pDst)
+         lorieUnmapPixmap(lorieCopy.src);
+     lorieUnmapPixmap(pDst);
 diff --git a/lorie/src/main/cpp/recipes/cast.cmake b/lorie/src/main/cpp/recipes/cast.cmake
 new file mode 100644
 index 0000000..9c4b0f8
