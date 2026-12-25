@@ -21,6 +21,28 @@ Trên Mac: `adb forward tcp:0 localabstract:linux-cast`, rồi nối app vào c�
 
 `scripts/linux.sh` là ví dụ mở cả desktop XFCE (cần đặt cả hai file trong `scripts/` vào `~/.termux/`). Nó cần root, chroot Debian ở `/data/local/tmp/chrootDebian` và Turnip; sửa `ALLOWED_SSID` cho hợp với bạn.
 
+## Kích thước hình truyền đi
+Mặc định **1920x1080 (tỉ lệ 16:9), 60 fps, 20 Mbps**. Kích thước này độc lập với màn hình điện thoại.
+
+App trên Mac quyết định kích thước: khi kết nối, app gửi chiều rộng, chiều cao, fps và bitrate mong muốn, desktop Linux đổi theo đúng cỡ đó. Hình được truyền 1:1, không co giãn trên điện thoại; app Mac tự co theo cửa sổ.
+
+| Thông số | Giới hạn | Ghi chú |
+|---|---|---|
+| Chiều rộng | 640–3840 | làm tròn xuống bội số của 8 |
+| Chiều cao | 480–2160 | làm tròn xuống số chẵn |
+| Tỉ lệ | tuỳ ý | không bắt buộc 16:9, ví dụ 1920x1200 là 16:10 |
+| Fps | 10–60 | màn hình đứng yên thì không gửi khung nào |
+| Bitrate | 1–80 Mbps | CBR; trang web thường chỉ dùng vài Mbps |
+
+Giá trị ngoài giới hạn được đưa về mức gần nhất, và điện thoại báo lại kích thước thật trong gói HELLO_ACK. Riêng 1360x768 được đổi thành 1352x768.
+
+Đã thử: 1280x720, 1352x768, 1600x900, 1920x1080, 2560x1440. Riêng 1920x1200 mới thử tạo video với màn hình trống. Các cỡ khác, gồm cả 4K, chưa thử.
+
+Đặt cỡ desktop trước khi Mac kết nối (sau đó dùng theo yêu cầu của app):
+```
+linux-cast -s 2560x1440 -r 60 -- :0 -ac -noreset
+```
+
 ## Kiểm tra
 - `bash phone/nettest.sh`: kết nối, chuột, phím, ngắt giữa chừng.
 - `bash phone/abtest.sh TÊN "khoá=số,..."`: so màu video với ảnh gốc.
