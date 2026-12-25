@@ -333,10 +333,10 @@ index cb22aae..fd2c0f6 100644
   *
 diff --git a/lorie/src/main/cpp/lorie/cast.cpp b/lorie/src/main/cpp/lorie/cast.cpp
 new file mode 100644
-index 0000000..71a9a2d
+index 0000000..b155566
 --- /dev/null
 +++ b/lorie/src/main/cpp/lorie/cast.cpp
-@@ -0,0 +1,470 @@
+@@ -0,0 +1,533 @@
 +// linux-cast: máy chủ X của Termux:X11 vẽ bằng GPU thẳng vào surface của bộ nén phần cứng.
 +// Không có cửa sổ Android, không chép hình qua CPU ở chặng máy chủ X -> bộ nén.
 +// Không có -o: chờ app macOS nối qua "adb forward tcp:0 localabstract:linux-cast" (giao thức: PROTOCOL v1 trong plan).
@@ -431,9 +431,9 @@ index 0000000..71a9a2d
 +
 +// ---- Giao thức v1: mọi số little-endian (ARM64 sẵn là little-endian), đầu gói 8 byte ----
 +enum : uint8_t {
-+    P_HELLO_ACK = 0x01, P_VIDEO_CONFIG = 0x02, P_VIDEO_FRAME = 0x03, P_PONG = 0x06,
++    P_HELLO_ACK = 0x01, P_VIDEO_CONFIG = 0x02, P_VIDEO_FRAME = 0x03, P_CLIPBOARD_OUT = 0x05, P_PONG = 0x06,
 +    P_HELLO = 0x81, P_MOUSE_MOVE = 0x82, P_MOUSE_BUTTON = 0x83, P_SCROLL = 0x84, P_KEY = 0x85,
-+    P_TEXT = 0x86, P_RELEASE_ALL = 0x87, P_REQUEST_KEYFRAME = 0x88, P_PING = 0x8A,
++    P_TEXT = 0x86, P_RELEASE_ALL = 0x87, P_REQUEST_KEYFRAME = 0x88, P_CLIPBOARD_IN = 0x89, P_PING = 0x8A,
 +};
 +struct __attribute__((packed)) Header { uint8_t type, flags; uint16_t reserved; uint32_t length; };
 +struct __attribute__((packed)) Hello { char magic[4]; uint16_t version, width, height, fps; uint32_t bitrate, caps; };
@@ -441,12 +441,18 @@ index 0000000..71a9a2d
 +static_assert(sizeof(Header) == 8 && sizeof(Hello) == 20 && sizeof(HelloAck) == 16, "wire layout");
 +#define MAX_PACKET (16u << 20)
 +#define MAX_TEXT 65536u
++#define MAX_CLIPBOARD (1u << 20)
++#define CAP_CLIPBOARD 2u
 +
 +static pthread_mutex_t sendLock = PTHREAD_MUTEX_INITIALIZER, xLock = PTHREAD_MUTEX_INITIALIZER;
 +static int sock = -1, xFd = -1;
 +static lorie_shared_server_state *shared;
 +static volatile bool draining;
 +static pthread_t drainThread;
++// Giữ clientLock khi gửi clipboard từ luồng khác, để sock không bị đóng giữa chừng
++static pthread_mutex_t clientLock = PTHREAD_MUTEX_INITIALIZER;
++static bool clipboardOn;
++static char *fromMac; // văn bản Mac vừa đưa sang, không gửi ngược lại
 +static bool streaming, keyDown[KEY_CNT], buttonDown[4];
 +
 +static bool sendPacket(int fd, uint8_t type, uint8_t flags, const void *a, size_t an, const void *b, size_t bn) {
@@ -606,6 +612,57 @@ index 0000000..71a9a2d
 +    }
 +}
 +
++// ---- Clipboard ----
++static void clipboardEnable(bool on) {
++    pthread_mutex_lock(&clientLock);
++    clipboardOn = on;
++    free(fromMac);
++    fromMac = nullptr;
++    pthread_mutex_unlock(&clientLock);
++    lorieEvent e{};
++    e.clipboardEnable = { .t = EVENT_CLIPBOARD_ENABLE, .enable = on };
++    sendX(e);
++}
++
++// Đi cùng đường với phím nên máy chủ X nhận đúng thứ tự
++static void clipboardFromMac(const uint8_t *p, size_t n) {
++    if (!clipboardOn || !n) return;
++    char *s = (char *) malloc(n + 1);
++    if (!s) return;
++    size_t k = 0;
++    for (size_t i = 0; i < n; i++) if (p[i]) s[k++] = (char) p[i]; // phía X dùng chuỗi kết thúc bằng 0
++    s[k] = 0;
++    if (!k) { free(s); return; }
++    pthread_mutex_lock(&xLock);
++    lorieEvent e{};
++    e.type = EVENT_CLIPBOARD_ANNOUNCE;
++    write(xFd, &e, sizeof(e));
++    e.clipboardSend = { .t = EVENT_CLIPBOARD_SEND, .count = (uint32_t) k };
++    write(xFd, &e, sizeof(e));
++    for (size_t at = 0; at < k;) {
++        ssize_t r = write(xFd, s + at, k - at);
++        if (r < 0 && errno == EINTR) continue;
++        if (r <= 0) break;
++        at += r;
++    }
++    pthread_mutex_unlock(&xLock);
++    pthread_mutex_lock(&clientLock);
++    free(fromMac);
++    fromMac = s;
++    pthread_mutex_unlock(&clientLock);
++}
++
++static void clipboardToMac(const char *s, size_t n) {
++    pthread_mutex_lock(&clientLock);
++    // Trình quản lý clipboard có thể nhận lấy chính văn bản của Mac rồi rao lại
++    if (clipboardOn && sock >= 0 && n && n <= MAX_CLIPBOARD && !(fromMac && strlen(fromMac) == n && !memcmp(fromMac, s, n))) {
++        free(fromMac);
++        fromMac = nullptr;
++        sendPacket(sock, P_CLIPBOARD_OUT, 0, s, n, nullptr, 0);
++    }
++    pthread_mutex_unlock(&clientLock);
++}
++
 +// ---- Kết nối ----
 +static bool readAll(int fd, void *p, size_t n) {
 +    for (auto *b = (char *) p; n;) {
@@ -626,8 +683,9 @@ index 0000000..71a9a2d
 +    if (W == 1360 && H == 768) W = 1352; // libxcvt luôn đổi 1360x768 thành 1366x768, bộ vẽ sẽ chờ mãi
 +    FPS = clampInt(h.fps, 10, 60);
 +    BITRATE = clampInt((int) (h.bitrate > 80000000u ? 80000000u : h.bitrate), 1000000, 80000000);
-+    HelloAck a = { 1, (uint16_t) W, (uint16_t) H, (uint16_t) FPS, 1, {}, 0 };
++    HelloAck a = { 1, (uint16_t) W, (uint16_t) H, (uint16_t) FPS, 1, {}, h.caps & CAP_CLIPBOARD };
 +    if (!sendPacket(sock, P_HELLO_ACK, 0, &a, sizeof(a), nullptr, 0)) return false;
++    clipboardEnable(h.caps & CAP_CLIPBOARD); // trước khi mở bộ nén, kẻo sót bản sao chép lúc đang mở
 +    if (!startStream()) return false;
 +    dprintf(2, "linux-cast: client connected, %dx%d@%d, %d Mbps\n", W, H, FPS, BITRATE / 1000000);
 +    return true;
@@ -635,10 +693,10 @@ index 0000000..71a9a2d
 +
 +// Đọc và xử lý đúng một gói; false = ngắt kết nối
 +static bool handlePacket() {
-+    static uint8_t body[MAX_TEXT];
++    static uint8_t body[MAX_CLIPBOARD];
 +    Header h;
 +    if (!readAll(sock, &h, sizeof(h)) || h.length > MAX_PACKET) return false;
-+    if (h.length > sizeof(body)) {
++    if (h.length > (h.type == P_CLIPBOARD_IN ? MAX_CLIPBOARD : MAX_TEXT)) { // quá dài: đọc bỏ
 +        for (size_t left = h.length; left;) {
 +            size_t n = left < sizeof(body) ? left : sizeof(body);
 +            if (!readAll(sock, body, n)) return false;
@@ -672,6 +730,7 @@ index 0000000..71a9a2d
 +            key((uint16_t) (body[0] | body[1] << 8), body[2] != 0);
 +            break;
 +        case P_TEXT: text(body, h.length); break;
++        case P_CLIPBOARD_IN: clipboardFromMac(body, h.length); break;
 +        case P_RELEASE_ALL: releaseAll(); break;
 +        case P_REQUEST_KEYFRAME: {
 +            AMediaFormat *p = AMediaFormat_new();
@@ -693,9 +752,12 @@ index 0000000..71a9a2d
 +    if (sock < 0) return;
 +    shutdown(sock, SHUT_RDWR); // luồng gửi đang chờ sẽ thoát ngay
 +    releaseAll();
++    clipboardEnable(false);
 +    stopStream();
++    pthread_mutex_lock(&clientLock);
 +    close(sock);
 +    sock = -1;
++    pthread_mutex_unlock(&clientLock);
 +    dprintf(2, "linux-cast: client disconnected\n");
 +}
 +
@@ -749,12 +811,13 @@ index 0000000..71a9a2d
 +    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
 +    lorieEvent e;
 +    while (read(fd, &e, sizeof(e)) == sizeof(e)) {
-+        if (e.type == EVENT_CLIPBOARD_SEND) { // chưa dùng, đọc bỏ
-+            for (uint32_t left = e.clipboardSend.count; left;) {
-+                char b[4096]; ssize_t r = read(fd, b, left < sizeof(b) ? left : sizeof(b));
-+                if (r <= 0) return nullptr;
-+                left -= r;
-+            }
++        if (e.type == EVENT_CLIPBOARD_SEND) {
++            // Nhận hết rồi mới gửi, để máy chủ X không phải chờ đường USB
++            uint32_t n = e.clipboardSend.count;
++            char *s = (char *) malloc(n + 1);
++            if (!s || !readAll(fd, s, n)) return nullptr;
++            clipboardToMac(s, n);
++            free(s);
 +        } else if (e.type == EVENT_SHARED_SERVER_STATE) {
 +            int sfd = ancil_recv_fd(fd);
 +            if (shared) { close(sfd); continue; } // cùng một vùng nhớ, gửi lại khi máy chủ X reset
@@ -807,8 +870,168 @@ index 0000000..71a9a2d
 +    }
 +    _exit(0);
 +}
+diff --git a/lorie/src/main/cpp/lorie/clipboard.c b/lorie/src/main/cpp/lorie/clipboard.c
+index e5f6e37..95df0c5 100644
+--- a/lorie/src/main/cpp/lorie/clipboard.c
++++ b/lorie/src/main/cpp/lorie/clipboard.c
+@@ -204,6 +204,13 @@ static Atom xaTIMESTAMP = 0, xaTEXT = 0, xaCLIPBOARD = 0, xaTARGETS = 0, xaSTRIN
+ static Bool clipboardEnabled = FALSE;
+ static const char* cachedData = NULL;
+ 
++// linux-cast: a long text comes in pieces (INCR), each one is sent after the previous property is deleted
++#define MAX_PIECES (4u << 20)
++static Atom xaINCR = 0, incrTarget = 0;
++static char *incrData = NULL;
++static size_t incrSize = 0;
++static Bool incrPending = FALSE;
++
+ struct LorieDataTarget {
+     ClientPtr client;
+     Atom selection;
+@@ -244,6 +251,56 @@ static Bool lorieHasAtom(Atom atom, const Atom list[], size_t size) {
+     return FALSE;
+ }
+ 
++static void lorieIncrReset(void) {
++    free(incrData);
++    incrData = NULL;
++    incrSize = 0;
++    incrTarget = 0;
++}
++
++static void lorieHandleText(Atom target, const char* data, size_t size);
++
++static Bool lorieIncrPiece(__unused ClientPtr client, __unused void* closure) {
++    PropertyPtr prop;
++    incrPending = FALSE;
++    if (!incrTarget || dixLookupProperty(&prop, pScreenPtr->root, incrTarget, serverClient, DixReadAccess) != Success)
++        return TRUE;
++
++    if (prop->type != incrTarget || prop->format != 8 || incrSize + prop->size > MAX_PIECES)
++        lorieIncrReset(); // still deleting the property below, so the owner is not left waiting for this piece
++    else if (prop->size) {
++        char *grown = realloc(incrData, incrSize + prop->size);
++        if (grown) {
++            memcpy(grown + incrSize, prop->data, prop->size);
++            incrData = grown;
++            incrSize += prop->size;
++        } else
++            lorieIncrReset();
++    } else {
++        char *data = incrData;
++        size_t size = incrSize;
++        Atom target = incrTarget;
++        incrData = NULL;
++        lorieIncrReset();
++        if (data && clipboardEnabled)
++            lorieHandleText(target, data, size);
++        free(data);
++        DeleteProperty(serverClient, pScreenPtr->root, target);
++        return TRUE;
++    }
++    DeleteProperty(serverClient, pScreenPtr->root, prop->propertyName);
++    return TRUE;
++}
++
++static void loriePropertyCallback(__unused CallbackListPtr *callbacks, __unused void *data, void *args) {
++    PropertyStateRec *rec = (PropertyStateRec *) args;
++    if (!incrTarget || incrPending || rec->win != pScreenPtr->root || rec->state != PropertyNewValue || rec->prop->propertyName != incrTarget)
++        return;
++    // The property is still in use by the caller, it can only be deleted later
++    incrPending = TRUE;
++    QueueWorkProc(lorieIncrPiece, NULL, NULL);
++}
++
+ static void lorieHandleSelection(Atom target) {
+     PropertyPtr prop;
+     if (target != xaTARGETS && target != xaSTRING && target != xaUTF8_STRING)
+@@ -259,12 +316,21 @@ static void lorieHandleSelection(Atom target) {
+             lorieSelectionRequest(xaCLIPBOARD, xaUTF8_STRING);
+         else if (lorieHasAtom(xaSTRING, (const Atom*)prop->data, prop->size))
+             lorieSelectionRequest(xaCLIPBOARD, xaSTRING);
+-    } else if (target == xaSTRING && prop->type == xaSTRING && prop->format == 8) {
+-        if (prop->format != 8 || prop->type != xaSTRING)
+-            return lorieSendClipboardData("");
++        return;
++    }
++
++    if (prop->type == xaINCR) {
++        lorieIncrReset();
++        incrTarget = target;
++    } else if (prop->type == target && prop->format == 8)
++        lorieHandleText(target, prop->data, prop->size);
++    DeleteProperty(serverClient, pScreenPtr->root, target); // for INCR this asks for the first piece
++}
+ 
++static void lorieHandleText(Atom target, const char* data, size_t size) {
++    if (target == xaSTRING) {
+         size_t capacity, utf8Capacity;
+-        if (__builtin_add_overflow((size_t) prop->size, (size_t) 1, &capacity) ||
++        if (__builtin_add_overflow(size, (size_t) 1, &capacity) ||
+             __builtin_mul_overflow(capacity, (size_t) 2, &utf8Capacity))
+             return lorieSendClipboardData("");
+         char *filtered = calloc(capacity, 1);
+@@ -275,25 +341,25 @@ static void lorieHandleSelection(Atom target) {
+             return lorieSendClipboardData("");
+         }
+ 
+-        lorieConvertLF(prop->data,  filtered, prop->size);
++        lorieConvertLF(data, filtered, size);
+         lorieLatin1ToUTF8((unsigned char*) utf8, (unsigned char*) filtered);
+         log(DEBUG, "Sending clipboard to clients (%zu bytes)\n", strlen(utf8));
+         lorieSendClipboardData(utf8);
+         free(filtered);
+         free(utf8);
+-    } else if (target == xaUTF8_STRING && prop->type == xaUTF8_STRING && prop->format == 8) {
+-        if (!lorieCheckUTF8(prop->data, prop->size)) {
++    } else if (target == xaUTF8_STRING) {
++        if (!lorieCheckUTF8((const unsigned char*) data, size)) {
+             dprintf(2, "Invalid UTF-8 sequence in clipboard\n");
+             return lorieSendClipboardData("");
+         }
+ 
+         size_t capacity;
+-        if (__builtin_add_overflow((size_t) prop->size, (size_t) 1, &capacity))
++        if (__builtin_add_overflow(size, (size_t) 1, &capacity))
+             return lorieSendClipboardData("");
+         char *filtered = calloc(capacity, 1);
+         if (!filtered)
+             return lorieSendClipboardData("");
+-        lorieConvertLF(prop->data, filtered, prop->size);
++        lorieConvertLF(data, filtered, size);
+ 
+         log(DEBUG, "Sending clipboard to clients (%zu bytes)\n", strlen(filtered));
+         lorieSendClipboardData(filtered);
+@@ -316,6 +382,9 @@ static int lorieProcSendEvent(ClientPtr client) {
+ static void lorieSelectionCallback(__unused CallbackListPtr *callbacks, __unused void * data, void * args) {
+     SelectionInfoRec *info = (SelectionInfoRec *) args;
+ 
++    if (info->selection->selection == xaCLIPBOARD)
++        lorieIncrReset(); // whatever was being received is out of date
++
+     if (clipboardEnabled && info->selection->selection == xaCLIPBOARD && info->kind == SelectionSetOwner && info->selection->client != serverClient)
+         lorieSelectionRequest(xaCLIPBOARD, xaTARGETS);
+ }
+@@ -607,7 +676,7 @@ static void lorieClientStateCallback(__unused CallbackListPtr *callbacks, __unus
+ 
+ void lorieInitClipboard(void) {
+ #define ATOM(name) xa##name = MakeAtom(#name, strlen(#name), TRUE)
+-    ATOM(TIMESTAMP); ATOM(TEXT); ATOM(CLIPBOARD); ATOM(TARGETS); ATOM(STRING); ATOM(UTF8_STRING);
++    ATOM(TIMESTAMP); ATOM(TEXT); ATOM(CLIPBOARD); ATOM(TARGETS); ATOM(STRING); ATOM(UTF8_STRING); ATOM(INCR);
+ 
+     if (!origProcConvertSelection) {
+         origProcConvertSelection = ProcVector[X_ConvertSelection];
+@@ -621,6 +690,8 @@ void lorieInitClipboard(void) {
+ 
+     if (!AddCallback(&SelectionCallback, lorieSelectionCallback, NULL))
+         FatalError("Adding SelectionCallback failed\n");
++    if (!AddCallback(&PropertyStateCallback, loriePropertyCallback, NULL))
++        FatalError("Adding PropertyStateCallback failed\n");
+     if (!AddCallback(&ClientStateCallback, lorieClientStateCallback, NULL))
+         FatalError("Adding ClientStateCallback failed\n");
+ }
 diff --git a/lorie/src/main/cpp/lorie/cmdentrypoint.cpp b/lorie/src/main/cpp/lorie/cmdentrypoint.cpp
-index 96a8a1a..d47377d 100644
+index 96a8a1a..d5d1cea 100644
 --- a/lorie/src/main/cpp/lorie/cmdentrypoint.cpp
 +++ b/lorie/src/main/cpp/lorie/cmdentrypoint.cpp
 @@ -225,9 +225,11 @@ bool lorieStartServer(int serverArgc, char** serverArgv, JavaVM* javaVm, const l
@@ -825,6 +1048,33 @@ index 96a8a1a..d47377d 100644
  
      pthread_create(&t, nullptr, +[](void* cookie) -> void* {
          if (cookie && ((JavaVM*) cookie)->AttachCurrentThread(&serverEnv, nullptr) != JNI_OK)
+@@ -438,7 +440,14 @@ void handleLorieEvents(int fd, __unused int ready, __unused void *ignored) {
+                 break;
+             case EVENT_CLIPBOARD_SEND: {
+                 char *data = (char*) calloc(1, e.clipboardSend.count + 1);
+-                read(conn_fd, data, e.clipboardSend.count);
++                for (uint32_t got = 0; got < e.clipboardSend.count;) { // a long text does not come at once
++                    ssize_t r = read(fd, data + got, e.clipboardSend.count - got);
++                    if (r < 0 && errno == EINTR)
++                        continue;
++                    if (r <= 0)
++                        break;
++                    got += r;
++                }
+                 data[e.clipboardSend.count] = 0;
+                 QueueWorkProc(+[](__unused ClientPtr pClient, void *closure) -> Bool {
+                     // This must be done only on X server thread.
+@@ -491,7 +500,9 @@ void lorieSendClipboardData(const char* data) {
+         size_t len = strlen(data);
+         lorieEvent e = { .clipboardSend = { .t = EVENT_CLIPBOARD_SEND, .count = (uint32_t) len } };
+         write(conn_fd, &e, sizeof(e));
+-        write(conn_fd, data, len);
++        for (ssize_t r; len && ((r = write(conn_fd, data, len)) > 0 || errno == EINTR);)
++            if (r > 0)
++                data += r, len -= r;
+     }
+ }
+ 
 diff --git a/lorie/src/main/cpp/lorie/lorie.h b/lorie/src/main/cpp/lorie/lorie.h
 index 77e308d..ca2bfbb 100644
 --- a/lorie/src/main/cpp/lorie/lorie.h
