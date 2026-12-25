@@ -2,7 +2,6 @@
 
 echo "Đang dừng giao diện và các dịch vụ nền..."
 rm -f "$PREFIX/tmp/.linux-session"   # báo cho linux.sh biết đã dọn, khỏi dọn lần nữa
-pkill -9 -f termux.x11
 pkill -9 -f linux-cast/build/linux-cast   # không dùng -x: binder của Android đổi tên tiến trình
 pkill -9 pulseaudio
 su -c "rm -rf /data/data/com.termux/files/usr/tmp/.X*"

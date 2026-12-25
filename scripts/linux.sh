@@ -1,20 +1,15 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Cách dùng: ~/linux       ghép cửa sổ desktop bằng GPU (Turnip)
-#            ~/linux cpu   chạy desktop bằng CPU, dùng khi GPU bị lỗi
-#            ~/linux pc    GPU, hiện trên máy tính qua cáp USB (scrcpy), không mở trên điện thoại
-#            ~/linux mac   GPU, gửi thẳng sang app LinuxCast trên Mac qua cáp USB, không cần Termux:X11
-ON_PC=0
-ON_MAC=0
+# Mở desktop Debian, hiện trên Mac qua cáp USB (linux-cast + app LinuxCast)
+# Cách dùng: ~/linux       ghép cửa sổ desktop bằng GPU (Turnip); `~/linux mac` cũng vậy
+#            ~/linux cpu   ghép cửa sổ bằng CPU, dùng khi GPU bị lỗi
 LINUX_CAST="$HOME/linux-cast/build/linux-cast"
 case "${1:-gpu}" in
-    gpu) DESKTOP_GPU=1 ;;
+    gpu|mac) DESKTOP_GPU=1 ;;
     cpu) DESKTOP_GPU=0 ;;
-    pc)  DESKTOP_GPU=1; ON_PC=1 ;;
-    mac) DESKTOP_GPU=1; ON_MAC=1 ;;
-    *) echo "Cách dùng: $0 [gpu|cpu|pc|mac]"; exit 2 ;;
+    *) echo "Cách dùng: $0 [gpu|cpu]"; exit 2 ;;
 esac
 
-if [ "$ON_MAC" = 1 ] && [ ! -x "$LINUX_CAST" ]; then
+if [ ! -x "$LINUX_CAST" ]; then
     echo "Thiếu $LINUX_CAST. Chạy: bash ~/linux-cast/build.sh"
     exit 1
 fi
@@ -53,20 +48,15 @@ echo $$ > "$RUN_FILE"
 trap : INT   # Ctrl+C: dừng desktop nhưng vẫn chạy tiếp phần tự dọn ở cuối
 
 # 1. Dọn dẹp tiến trình và socket cũ bị kẹt
-pkill -9 -f termux.x11
 pkill -9 -f linux-cast/build/linux-cast   # không dùng -x: binder của Android đổi tên tiến trình
 su -c "rm -rf /data/data/com.termux/files/usr/tmp/.X*"
 
-# 2. Khởi động âm thanh và Termux-X11 (GPU: dùng lệnh turnip trong Debian)
+# 2. Khởi động âm thanh và linux-cast (máy chủ X, gửi hình qua USB)
 pulseaudio --start --load="module-native-protocol-tcp auth-ip-acl=127.0.0.1 auth-anonymous=1" --exit-idle-time=-1
-if [ "$ON_MAC" = 1 ]; then
-    "$LINUX_CAST" -- :0 -ac -noreset > "$PREFIX/tmp/linux-cast.log" 2>&1 &
-    CAST_PID=$!
-else
-    termux-x11 :0 &
-fi
+"$LINUX_CAST" -- :0 -ac -noreset > "$PREFIX/tmp/linux-cast.log" 2>&1 &
+CAST_PID=$!
 sleep 3
-if [ "$ON_MAC" = 1 ] && ! kill -0 "$CAST_PID" 2>/dev/null; then
+if ! kill -0 "$CAST_PID" 2>/dev/null; then
     echo "linux-cast không khởi động được:"
     tail -n 5 "$PREFIX/tmp/linux-cast.log"
     bash "$HOME/.termux/stop-linux.sh"
@@ -76,15 +66,7 @@ fi
 # Cấp quyền thư mục /tmp
 chmod 1777 $PREFIX/tmp
 
-# Mở cửa sổ Termux-X11 lên màn hình (chế độ pc và mac: hình hiện trên máy tính)
-if [ "$ON_MAC" = 1 ]; then
-    echo "[Mac] Cắm cáp USB rồi mở app LinuxCast trên Mac. Nhật ký: $PREFIX/tmp/linux-cast.log"
-elif [ "$ON_PC" = 1 ]; then
-    echo "[PC] Cắm cáp USB rồi chạy trên máy tính:"
-    echo "  scrcpy --new-display=1920x1080/160 --start-app=com.termux.x11 --keyboard=uhid"
-else
-    am start --user 0 -n com.termux.x11/.MainActivity
-fi
+echo "Cắm cáp USB rồi mở app LinuxCast trên Mac. Nhật ký: $PREFIX/tmp/linux-cast.log"
 
 # 3. Mount phân vùng và khởi chạy Debian XFCE
 su -c '
@@ -138,6 +120,4 @@ fi
 # Bỏ qua nếu stop-linux đã được chạy tay hoặc một phiên ~/linux mới đã mở.
 if [ "$(cat "$RUN_FILE" 2>/dev/null)" = "$$" ]; then
     bash "$HOME/.termux/stop-linux.sh"
-    # Phải gọi qua root: Android chặn Termux tự mở lại cửa sổ khi đang chạy nền
-    su -c "am start --user 0 -n com.termux/.app.TermuxActivity" >/dev/null 2>&1
 fi

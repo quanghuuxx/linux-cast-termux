@@ -19,7 +19,7 @@ linux-cast
 Không có tham số thì chạy ở màn hình `:0`, tương đương `linux-cast -- :0 -ac -noreset`.
 Trên Mac: `adb forward tcp:0 localabstract:linux-cast`, rồi nối app vào cổng được in ra. Giao thức nằm ở `docs/macos-plan.md`, mục 5.
 
-`scripts/linux.sh` là ví dụ mở cả desktop XFCE (`linux.sh mac`). Nó cần root, chroot Debian ở `/data/local/tmp/chrootDebian` và Turnip; sửa `ALLOWED_SSID` cho hợp với bạn.
+`scripts/linux.sh` là ví dụ mở cả desktop XFCE (cần đặt cả hai file trong `scripts/` vào `~/.termux/`). Nó cần root, chroot Debian ở `/data/local/tmp/chrootDebian` và Turnip; sửa `ALLOWED_SSID` cho hợp với bạn.
 
 ## Kiểm tra
 - `bash phone/nettest.sh`: kết nối, chuột, phím, ngắt giữa chừng.
