@@ -333,10 +333,10 @@ index cb22aae..fd2c0f6 100644
   *
 diff --git a/lorie/src/main/cpp/lorie/cast.cpp b/lorie/src/main/cpp/lorie/cast.cpp
 new file mode 100644
-index 0000000..b155566
+index 0000000..e91a9ed
 --- /dev/null
 +++ b/lorie/src/main/cpp/lorie/cast.cpp
-@@ -0,0 +1,533 @@
+@@ -0,0 +1,535 @@
 +// linux-cast: máy chủ X của Termux:X11 vẽ bằng GPU thẳng vào surface của bộ nén phần cứng.
 +// Không có cửa sổ Android, không chép hình qua CPU ở chặng máy chủ X -> bộ nén.
 +// Không có -o: chờ app macOS nối qua "adb forward tcp:0 localabstract:linux-cast" (giao thức: PROTOCOL v1 trong plan).
@@ -409,7 +409,9 @@ index 0000000..b155566
 +    }
 +    AMediaFormat_setInt32(f, "i-frame-interval", 10);
 +    AMediaFormat_setInt32(f, "priority", 0);
-+    AMediaFormat_setInt32(f, "operating-rate", FPS * 2);
++    // Chạy nhanh gấp đôi để giảm trễ, nhưng chip chỉ gánh được cỡ 4K60: đòi quá mức đó thì không ra khung nào
++    int most = (int) (3840L * 2160 * 60 / ((long) W * H));
++    AMediaFormat_setInt32(f, "operating-rate", most > FPS * 2 ? FPS * 2 : most > FPS ? most : FPS);
 +    AMediaFormat_setInt32(f, "max-bframes", 0);
 +    AMediaFormat_setInt32(f, "latency", 1);
 +    AMediaFormat_setInt32(f, "vendor.qti-ext-enc-low-latency.enable", 1);
